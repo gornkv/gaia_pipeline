@@ -42,7 +42,7 @@ class JobMetrics(Hooks):
         # Размеры — байты JSON UTF-8 аргументов и результата с ошибкой, без сетевых заголовков.
         self.calls[data["uuid"]] = {
             "call_id": data["uuid"], "name": data["function"], "started_at": data["timestamp"],
-            "duration_seconds": duration, "time_limit_seconds": float(os.environ["BENCHMARK_GAIA_TOOL_TIMEOUT"]),
+            "duration_seconds": duration, "time_limit_seconds": float(os.environ["WORKER_TOOL_TIMEOUT"]),
             "status": "running" if completed is None else "timeout" if error and error["type"] == "timeout" else "error" if error else "success",
             "error": error,
             "request_bytes": len(json.dumps(data["arguments"], ensure_ascii=False).encode("utf-8")),
@@ -72,16 +72,21 @@ class JobMetrics(Hooks):
                 self.tool_event(event)
         scores = [score.value for score in data.sample.scores.values()]
         overflow = any(event["event"] == "model" and re.search(r"request \(\d+ tokens\).*context size", str(event.get("error") or "")) for event in events)
+        # Inspect возвращает переполнение как остановку модели, а не как исключение.
+        last_model = next((event for event in reversed(events) if event["event"] == "model"), {})
+        overflow = overflow or any(choice["stop_reason"] == "model_length" for choice in last_model.get("output", {}).get("choices", []))
         timed_out = any(event["event"] == "sample_limit" and event["type"] == "time" for event in events)
         self.result = "context_overflow" if overflow else "timeout" if timed_out else "sample_error" if data.sample.error else "solved" if any(
             value == "C" or value is True or isinstance(value, (int, float)) and value > 0 for value in scores
         ) else "unsolved"
-        self.score = value_to_float()(scores[0]) if scores and not data.sample.error and not timed_out and not overflow else None
-        self.error = "model:context_overflow" if overflow else "benchmark:sample" if data.sample.error else None
-        if data.sample.error:
-            reason = re.search(r"benchmark:(repeated_actions|no_tool_calls)\b", data.sample.error.message)
+        self.score = value_to_float()(scores[0]) if scores and not data.sample.error and not overflow else None
+        self.error = "sample_time_limit" if timed_out else "model:context_overflow" if overflow else "benchmark:exception" if data.sample.error else None
+        if data.sample.error and not timed_out:
+            reason = re.search(r"\b(?:model|backend|inspect|benchmark):[a-z_]+\b", data.sample.error.message)
             if reason:
                 self.error = reason.group()
+            elif "chat_choices_from_openai" in (getattr(data.sample.error, "traceback", None) or ""):
+                self.error = "inspect:response_format"
         self.save()
 
 
@@ -276,7 +281,7 @@ def main() -> None:
         "--time-limit", os.environ["BENCHMARK_TIME_LIMIT"],
         "-M", f"client_timeout={os.environ['BENCHMARK_TIME_LIMIT']}",
         "-T", f"max_attempts={os.environ['BENCHMARK_GAIA_MAX_ATTEMPTS']}",
-        "-T", f"code_timeout={os.environ['BENCHMARK_GAIA_TOOL_TIMEOUT']}",
+        "-T", f"code_timeout={os.environ['WORKER_TOOL_TIMEOUT']}",
         "--no-fail-on-error",
     ]
     os.execvpe(command[0], command, env)

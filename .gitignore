@@ -11,5 +11,7 @@ __pycache__/
 /tests/*
 !/tests/test_launcher.py
 !/tests/test_config.py
+Почему сейчас остановился Worker расследует причины.!/tests/test_omlx.py
 !/tests/test_sheets_plan.js
+!/tests/test_gaia_mcp.py
 /worker/default.csv

@@ -34,9 +34,10 @@ class ConfigTest(unittest.TestCase):
                  patch.object(bootstrap.subprocess, "run") as install, \
                  patch.object(bootstrap.os, "execv") as execute:
                 builder.return_value.create.side_effect = create
+                install.return_value.returncode = 0
                 bootstrap.main()
                 bootstrap.main()
-                self.assertEqual(install.call_count, 1)
+                self.assertEqual(install.call_count, 2)
                 self.assertEqual(execute.call_count, 2)
                 self.assertEqual(execute.call_args.args[1], [str(root / ".venv/bin/python"), "-m", "worker.worker"])
                 self.assertIn(str(benchmark), install.call_args.args[0])
@@ -44,8 +45,20 @@ class ConfigTest(unittest.TestCase):
                 previous = ready.read_text()
                 requirements.write_text("package==2")
                 bootstrap.main()
-                self.assertEqual(install.call_count, 2)
+                self.assertEqual(install.call_count, 4)
                 self.assertNotEqual(ready.read_text(), previous)
+                # Без ensurepip запуск сам загружает pip, не вызывая apt или sudo.
+                import io
+                from types import SimpleNamespace
+                ready.unlink()
+                install.reset_mock()
+                install.side_effect = [SimpleNamespace(returncode=1), None, None]
+                with patch.object(bootstrap, "urlopen", return_value=io.BytesIO(b"pip installer")):
+                    bootstrap.main()
+                builder.assert_called_with(with_pip=False)
+                installer = root / "_state/cache/python/get-pip.py"
+                self.assertEqual(installer.read_bytes(), b"pip installer")
+                self.assertEqual(install.call_args_list[1].args[0], [str(root / ".venv/bin/python"), str(installer)])
 
     def test_worker_defaults_use_requested_names_and_small_model(self):
         from dotenv import dotenv_values
@@ -61,9 +74,9 @@ class ConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             root = Path(directory)
             values = {
-                "worker": "WORKER_BACKEND=external\nWORKER_SCAFFOLD=custom\nWORKER_GPU_NUM=0\n",
+                "worker": "WORKER_BACKEND=external\nWORKER_SCAFFOLD=custom\nWORKER_GPU_NUM=0\nWORKER_TOOL_TIMEOUT=120\n",
                 "backends/external": "BACKEND_EXTERNAL_API_URL=https://default.test/v1\nBACKEND_EXTERNAL_THINKING_BUDGET_LIMIT=\n",
-                "benchmarks/gaia": "BENCHMARK_GAIA_TOOL_TIMEOUT=120\n",
+                "benchmarks/gaia": "",
                 "benchmarks": "BENCHMARK_TOOLS=\n",
                 "scaffolds": "SCAFFOLD_AVG_TOKENS_PER_SECOND=30\nSCAFFOLD_FEATURES=\n",
                 "scaffolds/custom": "CUSTOM_SCAFFOLD_SETTING=loaded\n",
@@ -75,13 +88,13 @@ class ConfigTest(unittest.TestCase):
                 path.write_text(content)
             (root / ".env").write_text("WORKER_GPU_NUM=2\nBACKEND_EXTERNAL_API_URL=https://root.test/v1\n")
             # Пользовательские .env внутри компонентов больше не читаются.
-            (root / "backends/external/.env").write_text("BENCHMARK_GAIA_TOOL_TIMEOUT=999\n")
+            (root / "backends/external/.env").write_text("WORKER_TOOL_TIMEOUT=999\n")
             os.environ["WORKER_GPU_NUM"] = "3"
             with patch("worker.worker.ROOT", root):
                 load_config()
             self.assertEqual(os.environ["WORKER_GPU_NUM"], "3")
             self.assertEqual(os.environ["BACKEND_EXTERNAL_API_URL"], "https://root.test/v1")
-            self.assertEqual(os.environ["BENCHMARK_GAIA_TOOL_TIMEOUT"], "120")
+            self.assertEqual(os.environ["WORKER_TOOL_TIMEOUT"], "120")
             self.assertEqual(os.environ["CUSTOM_SCAFFOLD_SETTING"], "loaded")
             self.assertEqual(os.environ["SCAFFOLD_AVG_TOKENS_PER_SECOND"], "30")
             self.assertEqual(os.environ["SCAFFOLD_FEATURES"], "")

@@ -6,8 +6,11 @@ import os
 import re
 import signal
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import time
+import venv
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
@@ -156,7 +159,24 @@ def job_snapshot(job: dict) -> dict:
 
 
         snapshot[component] = json.loads(path.read_text()) if path.exists() else None
+    if snapshot["job"]["status"] == "done" and snapshot["benchmark"] is not None and snapshot["benchmark"]["error"] == "sample_time_limit":
+        snapshot["job"].update(status="error", error="job:timeout")
     return snapshot
+
+
+def prepare_local_python(env: dict, runtime: Path) -> None:
+    directory = runtime / "python"
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(directory)
+    packages = next(directory.glob("lib/python*/site-packages"))
+    # Общие библиотеки доступны для импорта, но pip пишет только в среду этой job.
+    (packages / "framework.pth").write_text(sysconfig.get_path("purelib") + "\n")
+    pip = directory / "bin/pip"
+    pip.write_text(f"#!{directory / 'bin/python'}\nfrom pip._internal.cli.main import main\nraise SystemExit(main())\n")
+    pip.chmod(0o755)
+    for name in ("pip3", f"pip{sys.version_info.major}.{sys.version_info.minor}"):
+        (directory / "bin" / name).symlink_to("pip")
+    env.update(PATH=str(directory / "bin") + os.pathsep + env["PATH"],
+               VIRTUAL_ENV=str(directory), BASH_ENV=str(directory / "bin/activate"))
 
 
 def send_heartbeats(job: dict, stopped: Event, interval: float, on_progress: Callable) -> None:
@@ -234,6 +254,8 @@ def run_job(
                 env["WORKER_JOB_TOKEN"] = control["record"]["token"]
 
             error_code = "tools:start"
+            if env["WORKER_TOOL_SANDBOX"] == "local":
+                prepare_local_python(env, runtime)
             start_tools(env, logs, processes)
             error_code = "scaffold:start"
             start_scaffold(env, logs, scaffold_port_base + slot, processes)
@@ -246,7 +268,7 @@ def run_job(
 
 
             (logs / "error.log").write_text(str(error), encoding="utf-8")
-            final_error = "job:timeout"
+            final_status, final_error = "error", "job:timeout"
         except subprocess.CalledProcessError as error:
             (logs / "error.log").write_text(str(error), encoding="utf-8")
             final_status = "error"
@@ -259,13 +281,17 @@ def run_job(
 
             stopped.set()
             heartbeat.join()
-            for process in reversed(processes):
-                stop(process)
-            if control is not None:
-                stop_token_processes(control["record"]["token"])
-        if control is not None and control["stopped"].is_set():
-            final_error = control["record"]["stop_error"]
-            final_status = "interrupted" if final_error == "job:interrupted" else "error"
-        job["report"].update(status=final_status, error=final_error)
+            if control is not None and control["stopped"].is_set():
+                final_error = control["record"]["stop_error"]
+                final_status = "interrupted" if final_error in {"job:interrupted", "backend:exited"} else "error"
+            job["report"].update(status=final_status, error=final_error)
+            try:
+                snapshot = job_snapshot(job)
+                on_progress(snapshot)
+            finally:
+                for process in reversed(processes):
+                    stop(process)
+                if control is not None:
+                    stop_token_processes(control["record"]["token"])
 
-        return job_snapshot(job)
+        return snapshot

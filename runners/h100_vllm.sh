@@ -1,0 +1,15 @@
+#!/bin/sh
+cd -- "$(dirname -- "$0")/.." && \
+XDG_CACHE_HOME="$PWD/_state/cache" \
+PATH="$PWD/_state/vendor/bin:$PATH" \
+WORKER_NAME=h100_vllm \
+WORKER_BACKEND=vllm \
+WORKER_MODEL=RedHatAI/Qwen3.5-9B-FP8-dynamic \
+WORKER_MODEL_ALIAS=Qwen3.5-9B \
+WORKER_MODEL_CONTEXT_LIMIT=262144 \
+WORKER_PARALLEL=64 \
+WORKER_GPU_NUM=0 \
+BACKEND_VLLM_KV_CACHE_DTYPE=turboquant_4bit_nc \
+BACKEND_VLLM_BATCH_TOKENS=8192 \
+BACKEND_VLLM_GPU_MEMORY_UTILIZATION=0.90 \
+exec python3 -m worker

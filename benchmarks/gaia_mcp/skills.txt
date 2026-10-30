@@ -1,0 +1,14 @@
+https://github.com/anthropics/skills/tree/main/skills/pdf
+https://github.com/anthropics/skills/tree/main/skills/xlsx
+https://github.com/anthropics/skills/tree/main/skills/docx
+https://github.com/anthropics/skills/tree/main/skills/pptx
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/sympy
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/polars
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/networkx
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/exploratory-data-analysis
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/statistical-analysis
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/geopandas
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/astropy
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/scientific-critical-thinking
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/citation-management
+https://github.com/K-Dense-AI/scientific-agent-skills/tree/main/skills/exa-search

@@ -17,7 +17,7 @@ from worker.job import (
     feature_environment, job_environment, job_directories, start_scaffold,
 )
 from worker.worker import (
-    FIELDS, plan_request, reserve_ports, reserve_gpu, start_backend, create_worker_logs, execute_plan, avg_columns, snapshot_columns, archive_logs, publish_result, flush_results, record_job_progress, request_job_stop, create_job_control, save_job_control, restore_job_results,
+    FIELDS, plan_request, reserve_ports, reserve_gpu, start_backend, create_worker_logs, execute_plan, avg_columns, snapshot_columns, archive_logs, publish_result, flush_results, send_batch, acknowledge_batch, record_job_progress, request_job_stop, create_job_control, save_job_control, restore_job_results,
 )
 
 
@@ -115,13 +115,13 @@ class RunnerTest(unittest.TestCase):
 
     def test_conda_installer_runs_once_and_reuses_environment(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(llama, "ROOT", Path(directory)), \
-             patch.dict("os.environ", DEFAULTS | {"BACKEND_LLAMA_ACCELERATOR": "cuda"}, clear=True), patch.object(llama.platform, "system", return_value="Linux"), \
+             patch.dict("os.environ", DEFAULTS | {"BACKEND_LLAMA_ACCELERATOR": "cpu"}, clear=True), patch.object(llama.platform, "system", return_value="Linux"), \
              patch.object(llama.platform, "machine", return_value="x86_64"), \
              patch.object(llama.shutil, "which", return_value=None):
             root = Path(directory) / "_state/cache/llama-conda"
             root.mkdir(parents=True)
             (root / "micromamba-linux-64").touch()
-            binary = root / f"{llama.LLAMA_VERSION}-linux-64-cuda/bin/llama-server"
+            binary = root / f"{llama.LLAMA_VERSION}-linux-64-cpu/bin/llama-server"
             def run(cmd, **kwargs):
                 binary.parent.mkdir(parents=True, exist_ok=True)
                 binary.touch()
@@ -129,7 +129,7 @@ class RunnerTest(unittest.TestCase):
                 self.assertIsNone(llama.install())
                 self.assertIsNone(llama.install())
                 self.assertEqual(commands.call_count, 1)
-                self.assertIn(f"llama.cpp={llama.LLAMA_VERSION}=cuda129_*", commands.call_args.args[0])
+                self.assertIn(f"llama.cpp={llama.LLAMA_VERSION}=cpu_mkl_*", commands.call_args.args[0])
                 self.assertNotIn("sudo", commands.call_args.args[0])
                 marker = Path(directory) / f"_state/runtime/llama/{binary.parents[1].name}.ready"
                 marker.unlink()
@@ -200,7 +200,7 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(cmd[0], "llama-server")
             for flag, value in [("--ctx-size", "1217936"), ("--kv-unified-per-slot", "262144"),
                                 ("--parallel", "6"), ("--port", "18023"),
-                                ("--batch-size", "1024"), ("--fit", "off")]:
+                                ("--batch-size", "1024"), ("--fit", "off"), ("--device", "CUDA0")]:
                 self.assertEqual(cmd[cmd.index(flag) + 1], value)
 
     def test_native_llama_m2_profile(self):
@@ -270,7 +270,8 @@ class RunnerTest(unittest.TestCase):
                 final = run_job(row, "test", root / "logs", 0, 19000, 0.01, receive)
             logs = next((root / "logs/jobs").iterdir())
             self.assertTrue(progress)
-            self.assertEqual(progress[-1]["job"]["status"], "running")
+            self.assertTrue(any(snapshot["job"]["status"] == "running" for snapshot in progress))
+            self.assertEqual(progress[-1]["job"]["status"], "done")
             self.assertEqual(final["job"]["status"], "done")
             self.assertEqual(final.keys(), progress[-1].keys())
             self.assertEqual(final["calls"], progress[-1]["calls"])
@@ -343,7 +344,7 @@ class RunnerTest(unittest.TestCase):
         import subprocess
         for phase, expected_status, expected_error in [
             ("tools", "error", "tools:start"), ("scaffold", "error", "scaffold:start"),
-            ("benchmark", "error", "benchmark:exit_1"), ("timeout", "done", "job:timeout"),
+            ("benchmark", "error", "benchmark:exit_1"), ("timeout", "error", "job:timeout"),
             ("sigterm", "error", "benchmark:sigterm"), ("sigkill", "error", "benchmark:sigkill"),
         ]:
             with self.subTest(phase=phase), tempfile.TemporaryDirectory() as directory, \
@@ -412,9 +413,9 @@ class RunnerTest(unittest.TestCase):
                      patch("worker.worker.plan_request", side_effect=request), patch("worker.worker.run_job", side_effect=execute_job):
                     self.assertEqual(execute_plan(create_worker_logs()), 0)
                 self.assertEqual(updates[-1]["status"], "error")
-                self.assertEqual(updates[-1]["result"], "error")
+                self.assertNotIn("result", updates[-1])
                 self.assertEqual(updates[-1]["error"], "job:heartbeat_timeout")
-                self.assertNotIn("heartbeat_at", updates[-1])
+                self.assertRegex(updates[-1]["heartbeat_at"], r"^\d\d-\d\d \d\d:\d\d$")
                 self.assertTrue(all(not process.is_running() for process in spawned))
                 self.assertFalse(list(root.glob("_state/runtime/jobs/*/*.json")))
                 with next(root.glob("_state/logs/*/results.csv")).open() as source:
@@ -435,7 +436,7 @@ class RunnerTest(unittest.TestCase):
 
     def test_worker_shutdown_preserves_backend_worker_and_signal_causes(self):
         for failure, expected_status, expected_error in [
-            ("backend", "error", "backend:exited"),
+            ("backend", "interrupted", "backend:exited"),
             ("worker", "error", "worker:failed"),
             ("signal", "interrupted", "job:interrupted"),
             ("exit", "error", "worker:failed"),
@@ -453,15 +454,21 @@ class RunnerTest(unittest.TestCase):
                     self.assertTrue(stopped.wait(3))
                     return job_report("reason")
                 def wait_for_job(*args, **kwargs):
+                    if not any(hasattr(future, "control") for future in args[0]):
+                        from concurrent.futures import wait
+                        return wait(*args, **kwargs)
                     self.assertTrue(started.wait(2))
                     if failure == "worker":
                         raise OSError("worker failure")
                     if failure in ("signal", "exit"):
                         raise SystemExit(143 if failure == "signal" else 1)
                 process = Mock(poll=lambda: 1 if failure == "backend" and started.is_set() else None, returncode=1)
+                from copy import deepcopy
+                flushed = []
                 with patch.dict(os.environ, DEFAULTS | {"WORKER_PARALLEL": "1", "WORKER_GPU_NUM": ""}), \
                      patch("worker.worker.ROOT", root), patch("worker.worker.reserve_ports", return_value=nullcontext(18000)), \
-                     patch("worker.worker.start_backend", return_value=nullcontext(process)), \
+                     patch("worker.worker.start_backend", side_effect=[nullcontext(process), RuntimeError("restart failed")]), \
+                     patch("worker.worker.flush_results", side_effect=lambda results: flushed.append(deepcopy(results["pending"])) or False), \
                      patch("worker.worker.plan_request", side_effect=request), patch("worker.worker.run_job", side_effect=job), \
                      patch("worker.worker.wait", side_effect=wait_for_job), \
                      patch("worker.worker.stop_token_processes", side_effect=lambda *_: stopped.set()):
@@ -473,29 +480,82 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(record["snapshot"]["job"]["error"], expected_error)
                 with next(root.glob("_state/logs/*/results.csv")).open() as source:
                     self.assertEqual(list(csv.DictReader(source))[0]["error"], expected_error)
+                self.assertEqual(flushed[-1]["reason"]["values"]["error"], expected_error)
+
+    def test_backend_restart_continues_with_new_jobs_and_excludes_interrupted_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            started, stopped = Event(), Event()
+            claims = []
+            first = dict.fromkeys(FIELDS, "")
+            first.update(job_id="first", model="m", status="running", worker_id="test")
+            second = first | {"job_id": "second"}
+            queue = [first, second]
+            failed = Mock(poll=lambda: 1 if started.is_set() else None, returncode=1)
+            healthy = Mock(poll=lambda: None)
+            def request(action, **kwargs):
+                if action != "claim":
+                    return []
+                claims.append(kwargs["exclude_job_ids"])
+                if queue and (queue[0]["job_id"] == "first" or backend.call_count == 2):
+                    return queue.pop(0)
+                return None
+            def job(row, *args, **kwargs):
+                if row["job_id"] == "first":
+                    started.set()
+                    self.assertTrue(stopped.wait(3))
+                return job_report(row["job_id"])
+            with patch.dict(os.environ, DEFAULTS | {"WORKER_PARALLEL": "1", "WORKER_GPU_NUM": ""}), \
+                 patch("worker.worker.ROOT", root), \
+                 patch("worker.worker.reserve_ports", return_value=nullcontext(18000)), \
+                 patch("worker.worker.start_backend", side_effect=[nullcontext(failed), nullcontext(healthy)]) as backend, \
+                 patch("worker.worker.plan_request", side_effect=request), \
+                 patch("worker.worker.run_job", side_effect=job), \
+                 patch("worker.worker.stop_token_processes", side_effect=lambda *_: stopped.set()):
+                self.assertEqual(execute_plan(create_worker_logs()), 0)
+            self.assertEqual(backend.call_count, 2)
+            self.assertTrue(any("first" in excluded for excluded in claims))
+            with next(root.glob("_state/logs/*/results.csv")).open() as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual([(r["job_id"], r["status"], r["error"]) for r in rows],
+                             [("first", "interrupted", "backend:exited"), ("second", "done", "")])
 
     def test_runtime_recovery_interrupts_orphans_and_preserves_completed_results(self):
         with tempfile.TemporaryDirectory() as directory, patch("worker.worker.ROOT", Path(directory)), \
-             patch.dict(os.environ, DEFAULTS), patch("worker.worker.stop_token_processes") as stop_tree, \
-             patch("worker.worker.plan_request") as request:
+             patch.dict(os.environ, DEFAULTS), patch("worker.worker.stop_token_processes") as stop_tree:
             row = dict.fromkeys(FIELDS, "")
             row.update(job_id="orphan", worker_id="old", status="running")
             control = create_job_control(row, "old")
-            restore_job_results("new")
-            request.assert_not_called()
+            pending = {}
+            restore_job_results("new", pending)
+            self.assertEqual(pending, {})
             control["record"]["heartbeat_at"] = 0
             save_job_control(control)
-            request.side_effect = lambda *args, **kwargs: self.assertTrue(stop_tree.called)
-            restore_job_results("new")
-            self.assertEqual(request.call_args.kwargs["values"], {
-                "worker_id": "old", "status": "error", "result": "error", "error": "job:heartbeat_timeout",
+            restore_job_results("new", pending)
+            self.assertTrue(stop_tree.called)
+            self.assertEqual(pending["orphan"]["values"], {
+                "worker_id": "old", "status": "error", "error": "job:heartbeat_timeout",
             })
+            self.assertTrue(control["path"].exists())
+            results = {"logs": Path(directory) / "new", "pending": pending}
+            with patch("worker.worker.plan_request", return_value=[]):
+                self.assertTrue(flush_results(results))
             self.assertFalse(control["path"].exists())
             control = create_job_control(row, "old")
             control["record"]["snapshot"] = job_report("orphan")
+            control["record"]["update"] = {"job_id": "orphan", "values": {
+                "worker_id": "old", "status": "done", "score": 1, "avg_tps": "42.25",
+            }}
             save_job_control(control)
-            restore_job_results("new")
-            self.assertEqual(request.call_args.kwargs["values"]["status"], "done")
+            with patch("worker.worker.plan_request", side_effect=ConnectionError("offline")), self.assertLogs(level="ERROR"):
+                restore_job_results("new", pending)
+                self.assertFalse(flush_results(results))
+            self.assertTrue(control["path"].exists())
+            pending.clear()
+            restore_job_results("another-worker-two-days-later", pending)
+            self.assertEqual(pending["orphan"]["values"]["avg_tps"], "42.25")
+            with patch("worker.worker.plan_request", return_value=[]):
+                self.assertTrue(flush_results(results))
             self.assertFalse(control["path"].exists())
 
     def test_batch_conflict_does_not_block_other_jobs_or_retry_forever(self):
@@ -512,6 +572,76 @@ class RunnerTest(unittest.TestCase):
             self.assertIn("old rejected: job_changed", log.output[0])
             self.assertEqual(results["pending"], {})
             self.assertTrue(all(not control["path"].exists() for control in controls))
+
+    def test_batch_acknowledgement_preserves_newer_update(self):
+        old = {"job_id": "one", "values": {"worker_id": "test", "status": "running"}}
+        final = {"job_id": "one", "values": {"worker_id": "test", "status": "done", "score": 1}}
+        with tempfile.TemporaryDirectory() as directory, patch("worker.worker.ROOT", Path(directory)):
+            control = create_job_control({"job_id": "one", "worker_id": "test"}, "test")
+            results = {"pending": {"one": old}}
+            sent = results["pending"].copy()
+            results["pending"]["one"] = final
+            acknowledge_batch(results, sent, [])
+            self.assertIs(results["pending"]["one"], final)
+            self.assertTrue(control["path"].exists())
+            acknowledge_batch(results, results["pending"].copy(), [])
+            self.assertEqual(results["pending"], {})
+            self.assertFalse(control["path"].exists())
+
+    def test_jobs_finish_locally_while_google_batch_is_blocked(self):
+        import time
+        from threading import Thread
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sending, release = Event(), Event()
+            queue = [dict.fromkeys(FIELDS, "") | {"job_id": str(i), "worker_id": "test", "model": "m"} for i in range(2)]
+            errors = []
+            def request(action, **values):
+                if action == "claim":
+                    return queue.pop(0) if queue else None
+                sending.set()
+                if not release.wait(8):
+                    raise TimeoutError("test did not release batch")
+                return []
+            def job(row, *args, control):
+                args[-1](job_report(row["job_id"], "running"))
+                self.assertTrue(sending.wait(5))
+                return job_report(row["job_id"])
+            def run():
+                try:
+                    execute_plan(create_worker_logs())
+                except BaseException as error:
+                    errors.append(error)
+            with patch.dict(os.environ, DEFAULTS | {"WORKER_PARALLEL": "2", "WORKER_GPU_NUM": "", "WORKER_HEARTBEAT_INTERVAL": "0.03"}), \
+                 patch("worker.worker.ROOT", root), patch("worker.worker.reserve_ports", return_value=nullcontext(18000)), \
+                 patch("worker.worker.start_backend", return_value=nullcontext(Mock(poll=lambda: None))), \
+                 patch("worker.worker.plan_request", side_effect=request), patch("worker.worker.run_job", side_effect=job):
+                thread = Thread(target=run)
+                thread.start()
+                try:
+                    self.assertTrue(sending.wait(5))
+                    deadline = time.monotonic() + 3
+                    rows = []
+                    while time.monotonic() < deadline:
+                        files = list(root.glob("_state/logs/*/results.csv"))
+                        if files:
+                            with files[0].open() as source:
+                                rows = list(csv.DictReader(source))
+                        if len(rows) == 2:
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(len(rows), 2)
+                    self.assertTrue(all(row["status"] == "done" for row in rows))
+                    records = list(root.glob("_state/runtime/jobs/*/*.json"))
+                    self.assertEqual(len(records), 2)
+                    self.assertTrue(all(json.loads(path.read_text())["snapshot"]["job"]["status"] == "done" for path in records))
+                    self.assertTrue(thread.is_alive())
+                finally:
+                    release.set()
+                    thread.join(5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(errors, [])
+                self.assertFalse(list(root.glob("_state/runtime/jobs/*/*.json")))
 
     def test_local_heartbeat_continues_while_google_batch_is_blocked(self):
         import time
@@ -556,7 +686,7 @@ class RunnerTest(unittest.TestCase):
 
             failures = []
             def call(action, **values):
-                self.assertEqual(__import__('threading').current_thread(), __import__('threading').main_thread())
+                self.assertNotEqual(__import__('threading').current_thread(), __import__('threading').main_thread())
                 if action == "claim":
                     self.assertEqual(values["model"], "m-alias")
                     return queue.pop(0) if queue else None
@@ -621,25 +751,17 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual([call.kwargs["json"]["action"] for call in post.call_args_list],
                          ["claim", "update", "update", "claim"])
 
-    @patch("worker.worker.time.sleep")
     @patch("worker.worker.requests.post")
-    def test_google_plan_retries_lost_and_empty_responses(self, post, sleep):
+    def test_google_plan_makes_one_short_attempt(self, post):
         from requests import ConnectionError
-        from requests.exceptions import JSONDecodeError
-        response = Mock()
-        response.json.return_value = {"ok": True, "result": {"job_id": "1"}}
-        post.side_effect = [ConnectionError("response lost"), JSONDecodeError("empty", "", 0), response]
-        with patch.dict(os.environ, {"WORKER_GOOGLE_SHEETS_API_URL": "https://test/exec", "WORKER_GOOGLE_SHEETS_TOKEN": "secret"}), \
-             self.assertLogs("worker.worker", level="WARNING") as logged:
-            self.assertEqual(plan_request("claim", model="m", worker_id="w", exclude_job_ids=[]), {"job_id": "1"})
-        self.assertEqual(len(logged.records), 2)
-        self.assertIn("action=claim attempt=1/3", logged.output[0])
-        self.assertIn("ConnectionError: response lost", logged.output[0])
-        self.assertIn("attempt=2/3", logged.output[1])
-        self.assertNotIn("secret", "\n".join(logged.output))
-        self.assertEqual(post.call_count, 3)
-        self.assertTrue(all(call == post.call_args_list[0] for call in post.call_args_list))
-        self.assertEqual(sleep.call_args_list, [unittest.mock.call(1), unittest.mock.call(2)])
+        post.side_effect = ConnectionError("response lost")
+        with patch.dict(os.environ, {"WORKER_GOOGLE_SHEETS_API_URL": "https://test/exec", "WORKER_GOOGLE_SHEETS_TOKEN": "secret"}):
+            with self.assertRaises(ConnectionError):
+                plan_request("claim", model="m", worker_id="w", exclude_job_ids=[])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["timeout"], 10)
+
+
 
     def test_daily_log_archives_preserve_recent_active_and_open_files(self):
         import zipfile
@@ -678,16 +800,15 @@ class RunnerTest(unittest.TestCase):
                     self.assertIsNone(saved.testzip())
                 self.assertEqual(len(list((logs / "archives").glob("*.zip"))), 2)
 
-    @patch("worker.worker.time.sleep")
     @patch("worker.worker.requests.post")
-    def test_google_plan_retries_busy_lock(self, post, sleep):
-        post.return_value.json.side_effect = [{"ok": False, "error": "plan:busy"}, {"ok": True, "result": None}]
-        with patch.dict(os.environ, {"WORKER_GOOGLE_SHEETS_API_URL": "https://test/exec", "WORKER_GOOGLE_SHEETS_TOKEN": "secret"}), \
-             self.assertLogs("worker.worker", level="WARNING") as logged:
-            self.assertIsNone(plan_request("update", job_id="job1", values={"status": "done"}))
-        self.assertEqual(post.call_count, 2)
-        self.assertIn("job_id=job1", logged.output[0])
-        self.assertIn("plan busy", logged.output[0])
+    def test_google_plan_busy_is_retried_by_scheduler(self, post):
+        post.return_value.json.return_value = {"ok": False, "error": "plan:busy"}
+        with patch.dict(os.environ, {"WORKER_GOOGLE_SHEETS_API_URL": "https://test/exec", "WORKER_GOOGLE_SHEETS_TOKEN": "secret"}):
+            with self.assertRaisesRegex(RuntimeError, "plan:busy"):
+                plan_request("update_many", updates=[])
+        post.assert_called_once()
+
+
 
     def test_failed_log_archive_keeps_original_files(self):
         from datetime import datetime, timedelta
@@ -872,6 +993,27 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(results["pending"][job_id]["values"]["avg_tps"], expected)
         self.assertEqual(results["max_input_tokens"], {"a": 150, "b": 250})
 
+    @patch("worker.worker.os.fsync")
+    def test_session_min_tps_uses_only_done_jobs_without_errors(self, fsync):
+        with tempfile.TemporaryDirectory() as directory:
+            results = {"logs": Path(directory), "published": set(), "avg": {"tools": 0, "tool_time": 0, "jobs": 0},
+                       "max_input_tokens": {}, "started_at": 0, "writer": Mock(), "output": Mock(), "pending": {}}
+            for i, (status, error, peak, expected) in enumerate([
+                ("running", None, 1, ""), ("error", "job:timeout", 1, ""),
+                ("done", None, 100, "40.00"), ("done", None, 50, "20.00"),
+                ("done", "benchmark:repeated_actions", 1, "20.00"),
+                ("done", None, 200, "20.00"), ("interrupted", "job:interrupted", 1, "20.00"),
+                ("done", None, 10, "4.00"),
+            ]):
+                job_id = str(i)
+                row = dict.fromkeys(FIELDS, "") | {"job_id": job_id}
+                report = job_report(job_id, status)
+                report["benchmark"].update(result="unsolved", error=error, score=0)
+                report["scaffold"]["model"]["max_input_tokens"] = peak
+                publish_result(results, row, report)
+                self.assertEqual(results["pending"][job_id]["values"]["min_tps"], expected)
+            self.assertEqual(results["writer"].writerow.call_args.args[0]["min_tps"], "4.00")
+
     def test_completed_process_with_sample_error_is_not_published_as_done(self):
         for error, result in [('benchmark:repeated_actions', 'sample_error'),
                               ('model:context_overflow', 'context_overflow'), ('benchmark:sample', 'sample_error')]:
@@ -879,12 +1021,12 @@ class RunnerTest(unittest.TestCase):
             report['benchmark'].update(error=error, result=result, score=None)
             values = snapshot_columns(report)
             self.assertEqual(values['status'], 'error')
-            self.assertEqual(values['result'], result)
+            self.assertNotIn('result', values)
             self.assertEqual(values['error'], error)
         report = job_report()
         report['job']['error'] = 'job:timeout'
         self.assertEqual(snapshot_columns(report)['status'], 'error')
-        self.assertEqual(snapshot_columns(report)['result'], 'timeout')
+        self.assertNotIn('result', snapshot_columns(report))
         report = job_report()
         report['benchmark']['result'] = 'unsolved'
         self.assertEqual(snapshot_columns(report)['status'], 'done')
@@ -906,7 +1048,7 @@ class RunnerTest(unittest.TestCase):
         report["job"]["status"] = "running"
         self.assertEqual(snapshot_columns(report)["score"], "")
         self.assertEqual(FIELDS[FIELDS.index("status") + 1], "score")
-        self.assertEqual(FIELDS[FIELDS.index("tool_time_sum") + 1:FIELDS.index("tool_time_sum") + 3], ["tps", "avg_tps"])
+        self.assertEqual(FIELDS[FIELDS.index("full_time_sum") + 1:FIELDS.index("full_time_sum") + 3], ["tps", "avg_tps"])
 
     def test_model_backends_do_not_choose_tool_sandbox(self):
         for backend in [external, llama]:

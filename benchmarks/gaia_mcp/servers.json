@@ -1,0 +1,27 @@
+{
+  "bash": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/python",
+    "args": ["-m", "mcp_server_shell"]
+  },
+  "python": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/python",
+    "args": ["-m", "mcp_python"],
+    "tools": ["execute_python"]
+  },
+  "browser": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/node",
+    "args": ["${WORKER_ROOT}/_state/cache/gaia_mcp/node_modules/@playwright/mcp/cli.js", "--headless", "--isolated", "--browser", "chromium", "--output-dir", "${XDG_RUNTIME_DIR}/shared_files"]
+  },
+  "markitdown": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/markitdown-mcp"
+  },
+  "tavily": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/node",
+    "args": ["${WORKER_ROOT}/_state/cache/gaia_mcp/node_modules/tavily-mcp/build/index.js"],
+    "env": {"TAVILY_API_KEY": "${BENCHMARK_GAIA_MCP_TAVILY_API_KEY}"}
+  },
+  "fetch": {
+    "command": "${WORKER_ROOT}/_state/cache/gaia_mcp/venv/bin/python",
+    "args": ["-m", "mcp_server_fetch"]
+  }
+}

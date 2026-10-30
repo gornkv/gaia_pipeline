@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "dependencies": {
+    "@playwright/mcp": "0.0.83",
+    "tavily-mcp": "0.2.22"
+  }
+}

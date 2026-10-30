@@ -152,12 +152,16 @@ worker.run_jobs(Mock(poll=lambda: None), 18000,
                 if delayed:
                     self.assertEqual(process.stdout.readline().strip(), "ready")
                     process.terminate()
-                    child = psutil.Process(int(process.stdout.readline()))
+                    try:
+                        child = psutil.Process(int(process.stdout.readline()))
+                    except psutil.NoSuchProcess:
+                        # Быстрая очистка может завершить ребёнка ещё до чтения его PID тестом.
+                        child = None
                 else:
                     child = psutil.Process(int(process.stdout.readline()))
                     process.terminate()
                 self.assertEqual(process.wait(timeout=5), 143)
-                self.assertFalse(child.is_running())
+                self.assertTrue(child is None or not child.is_running())
                 record = json.loads(next(Path(directory).glob("_state/runtime/jobs/*/*.json")).read_text())
                 self.assertEqual(record["stop_error"], "job:interrupted")
             finally:

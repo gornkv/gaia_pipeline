@@ -17,14 +17,16 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from backends import error_code
 from .features import common as h
 
 
 class ModelClientHTTPError(RuntimeError):
-    def __init__(self, status_code: int, detail: str) -> None:
+    def __init__(self, status_code: int, detail: str, code: str | None = None) -> None:
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.code = code
 
 
 class ModelClient:
@@ -83,19 +85,24 @@ class ModelClient:
             log.write(json.dumps({"timestamp": time.time(), "status": response.status_code,
                                   "request": payload, "response_body": response.text}, ensure_ascii=False) + "\n")
         try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as error:
-            self.save_stats()
-            try:
-                detail = response.json().get("error", {}).get("message", response.text)
-            except Exception:
-                detail = response.text
+            result = response.json()
+        except ValueError as error:
+            if response.is_error:
+                raise ModelClientHTTPError(response.status_code, response.text[:4000]) from error
+            raise
+        if response.is_error or result.get("error"):
+            error = result.get("error") or {}
+            code = error_code(error)
+            detail = error.get("message", response.text)
             match = re.search(r"request \((\d+) tokens\).*context size", detail)
             if match:
                 self.model_stats["max_input_tokens"] = max(self.model_stats["max_input_tokens"] or 0, int(match.group(1)))
                 self.save_stats()
-            raise ModelClientHTTPError(response.status_code, detail[:4000]) from error
-        result = response.json()
+            # 400 исключает автоматический повтор потенциально уже исполненных tools.
+            status = 400 if code else response.status_code if response.is_error else 502
+            # Сохраняем код переполнения, иначе Inspect воспринимает его как обычную ошибку запроса.
+            context_code = "context_length_exceeded" if error.get("code") == "context_length_exceeded" else None
+            raise ModelClientHTTPError(status, f"{code}: {detail[:4000]}" if code else detail[:4000], context_code)
         usage = result.get("usage") or {}
         # Сохраняем пик входного контекста для промежуточного heartbeat job.
         input_tokens = usage.get("prompt_tokens", usage.get("input_tokens"))
@@ -256,7 +263,7 @@ def create_app(logs: Path) -> FastAPI:
         try:
             response = await scaffold.chat_completions(payload)
         except ModelClientHTTPError as error:
-            return JSONResponse({"error": {"message": error.detail, "type": "model_error"}}, status_code=error.status_code)
+            return JSONResponse({"error": {"message": error.detail, "type": "model_error", "code": error.code}}, status_code=error.status_code)
 
         response = dict(response)
         response.update(id=f"scaffold-{uuid.uuid4().hex}", model=model)

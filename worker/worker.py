@@ -32,9 +32,9 @@ from worker.job import run_job, stop, wait_http, stop_token_processes
 
 FIELDS = [
     "benchmark", "index", "model", "feature", "feature_envs", "experiment_id",
-    "worker_id", "job_id", "status", "score", "result", "error", "max_input_tokens", "tool_calls",
-    "tool_timeouts", "started_at", "full_time_sum", "tool_time_sum",
-    "tps", "avg_tps", "avg_job_time_limit", "avg_tool_count", "avg_tool_time", "jobs_count",
+    "worker_id", "job_id", "heartbeat_at", "status", "score", "error", "max_input_tokens", "tool_calls",
+    "tool_time_sum", "tool_timeouts", "started_at", "full_time_sum",
+    "tps", "avg_tps", "avg_job_time_limit", "avg_tool_count", "avg_tool_time", "jobs_count", "min_tps",
 ]
 
 
@@ -76,8 +76,8 @@ def snapshot_columns(snapshot: dict) -> dict:
     status = "error" if job["status"] == "done" and error else job["status"]
     return {
         "status": status,
+        "heartbeat_at": datetime.fromtimestamp(job["timestamp"], timezone.utc).strftime("%m-%d %H:%M"),
         "score": "" if score is None else score,
-        "result": "interrupted" if job["status"] == "interrupted" else "timeout" if job["error"] == "job:timeout" else "error" if job["status"] == "error" else "" if job["status"] == "running" and benchmark is None else benchmark["result"] or "",
         "error": error,
         "max_input_tokens": "" if max_input is None else str(max_input),
         "tps": f"{max_input / non_tool_time:.2f}" if max_input is not None and calls is not None and non_tool_time > 0 else "",
@@ -156,25 +156,40 @@ def reserve_ports(parallel: int):
 
 
 def plan_request(action: str, **values):
-    for attempt in range(3):
-        try:
-            response = requests.post(
-                os.environ["WORKER_GOOGLE_SHEETS_API_URL"],
-                json={"token": os.environ["WORKER_GOOGLE_SHEETS_TOKEN"], "action": action, **values}, timeout=60,
-            )
-            response.raise_for_status()
-            data = response.json()
+    request_id = uuid4().hex
+    started = time.monotonic()
+    stats = {"request_id": request_id, "action": action, "status": "error"}
+    if action == "update_many":
+        stats["updates"] = len(values["updates"])
+    try:
+        response = requests.post(
+            os.environ["WORKER_GOOGLE_SHEETS_API_URL"],
+            json={"token": os.environ["WORKER_GOOGLE_SHEETS_TOKEN"], "action": action, "request_id": request_id, **values},
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+        diagnostics = data.get("diagnostics")
+        if isinstance(diagnostics, dict) and diagnostics.get("request_id") == request_id:
+            stats["server"] = {
+                key: value for key, value in diagnostics.items()
+                if key in {"lock_wait_ms", "lock_held_ms", "server_ms", "jobs_rows", "jobs_columns",
+                           "jobs_metadata_missing", "jobs_read_ms", "jobs_reread_ms", "jobs_metadata_ms",
+                           "search_ms", "write_ms", "flush_ms", "written_rows", "rejected"}
+                and type(value) is int
+            }
+        if not data.get("ok"):
             if data.get("error") == "plan:busy":
-                raise requests.exceptions.RetryError("Google Sheets plan busy")
-            break
-        except requests.RequestException:
-            logging.getLogger(__name__).warning("Google Sheets action=%s attempt=%d/3 job_id=%s failed", action, attempt + 1, values.get("job_id", ""), exc_info=True)
-            if attempt == 2:
-                raise
-            time.sleep(attempt + 1)
-    if not data.get("ok"):
-        raise RuntimeError(f"Google Sheets plan: {data.get('error', 'invalid response')}")
-    return data["result"]
+                stats["status"] = "busy"
+            raise RuntimeError(f"Google Sheets plan: {data.get('error', 'invalid response')}")
+        stats["status"] = "ok"
+        return data["result"]
+    except requests.exceptions.Timeout:
+        stats["status"] = "timeout"
+        raise
+    finally:
+        stats["http_ms"] = round((time.monotonic() - started) * 1000)
+        logging.info("Google Sheets timing %s", json.dumps(stats))
 
 
 @contextmanager
@@ -211,7 +226,7 @@ def create_worker_logs() -> Path:
 @contextmanager
 def start_backend(logs: Path, port: int):
     os.environ["BACKEND_MODEL_BASE_URL"] = f"http://127.0.0.1:{port}/v1"
-    with (logs / "backend.log").open("w") as output:
+    with (logs / "backend.log").open("a") as output:
         process = subprocess.Popen(
             [sys.executable, "-m", f"backends.{os.environ['WORKER_BACKEND']}", str(port)],
             cwd=ROOT, stdout=output, stderr=subprocess.STDOUT,
@@ -230,6 +245,8 @@ def publish_result(results: dict, row: dict, snapshot: dict):
         return
     final = snapshot["job"]["status"] != "running"
     values = row | snapshot_columns(snapshot)
+    if values["started_at"]:
+        values["started_at"] = values["started_at"][5:16] if len(values["started_at"]) == 19 else values["started_at"]
     values.update(worker_id=results["logs"].name)
 
     values.update(avg_columns(results["avg"], snapshot))
@@ -237,35 +254,63 @@ def publish_result(results: dict, row: dict, snapshot: dict):
         results["max_input_tokens"][job_id] = int(values["max_input_tokens"])
     elapsed = time.time() - results["started_at"]
     values["avg_tps"] = f"{sum(results['max_input_tokens'].values()) / elapsed:.2f}" if elapsed > 0 else ""
+    if values["status"] == "done" and not values["error"] and values["tps"] != "":
+        results["min_tps"] = min(results.get("min_tps", float("inf")), float(values["tps"]))
+    values["min_tps"] = f"{results['min_tps']:.2f}" if "min_tps" in results else ""
     if final:
         results["writer"].writerow(values)
         results["output"].flush()
         os.fsync(results["output"].fileno())
         results["published"].add(job_id)
-    results["pending"][job_id] = {"job_id": job_id, "values": {key: values[key] for key in FIELDS[6:]}}
+    update = {"job_id": job_id, "values": {key: values[key] for key in FIELDS[6:]}}
+    if final:
+        path = ROOT / "_state/runtime/jobs" / results["logs"].name / f"{job_id}.json"
+        if path.exists():
+            record = json.loads(path.read_text())
+            record["update"] = update
+            save_job_control({"path": path, "record": record})
+    results["pending"][job_id] = update
+
+
+def send_batch(updates: dict):
+    try:
+        return plan_request("update_many", updates=list(updates.values())) or []
+    except Exception:
+        logging.exception("Google Sheets batch update failed; retaining %d updates for retry", len(updates))
+        return None
+
+
+def acknowledge_batch(results: dict, updates: dict, rejected: list) -> None:
+    for item in rejected:
+        logging.warning("Google Sheets job %s rejected: %s; discarding obsolete table update", item["job_id"], item["error"])
+    for job_id, update in updates.items():
+        if results["pending"].get(job_id) is not update:
+            continue
+        if update["values"]["status"] != "running":
+            (ROOT / "_state/runtime/jobs" / update["values"]["worker_id"] / f"{job_id}.json").unlink(missing_ok=True)
+        del results["pending"][job_id]
 
 
 def flush_results(results: dict) -> bool:
     if not results["pending"]:
         return True
-    try:
-        rejected = plan_request("update_many", updates=list(results["pending"].values())) or []
-    except Exception:
-        logging.exception("Google Sheets batch update failed; retaining %d updates for retry", len(results["pending"]))
+    updates = results["pending"].copy()
+    rejected = send_batch(updates)
+    if rejected is None:
         return False
-    for item in rejected:
-        logging.warning("Google Sheets job %s rejected: %s; discarding obsolete table update", item["job_id"], item["error"])
-    for job_id, update in results["pending"].items():
-        if update["values"]["status"] != "running":
-            (ROOT / "_state/runtime/jobs" / results["logs"].name / f"{job_id}.json").unlink(missing_ok=True)
-    results["pending"].clear()
+    acknowledge_batch(results, updates, rejected)
     return True
 
 
 def save_job_control(control: dict) -> None:
     path = control["path"]
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(control["record"]))
+    with temporary.open("w") as output:
+        json.dump(control["record"], output)
+        output.flush()
+        snapshot = control["record"]["snapshot"]
+        if snapshot is not None and snapshot["job"]["status"] != "running":
+            os.fsync(output.fileno())
     temporary.replace(path)
 
 
@@ -291,12 +336,12 @@ def record_job_progress(control: dict, snapshot: dict) -> None:
         if not final:
             return
         error = control["record"]["stop_error"]
-        snapshot["job"].update(status="interrupted" if error == "job:interrupted" else "error", error=error)
+        snapshot["job"].update(status="interrupted" if error in {"job:interrupted", "backend:exited"} else "error", error=error)
     control["record"].update(heartbeat_at=time.time(), snapshot=snapshot)
     save_job_control(control)
 
 
-def restore_job_results(worker_id: str) -> None:
+def restore_job_results(worker_id: str, pending: dict) -> None:
     directory = ROOT / "_state/runtime/jobs"
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "recovery.lock").open("a+") as lock:
@@ -319,78 +364,89 @@ def restore_job_results(worker_id: str) -> None:
                 continue
             stop_token_processes(record["token"])
             error = record.get("stop_error") or "job:heartbeat_timeout"
-            status = "interrupted" if error == "job:interrupted" else "error"
-            values = snapshot_columns(snapshot) if final else {"status": status, "result": "interrupted" if status == "interrupted" else "error", "error": error}
-            try:
-                plan_request("update", job_id=record["row"]["job_id"], values=values | {"worker_id": record["row"]["worker_id"]})
-            except Exception:
-                logging.exception("Could not restore job %s; retaining runtime record", record["row"]["job_id"])
-                continue
-            path.unlink(missing_ok=True)
+            status = "interrupted" if error in {"job:interrupted", "backend:exited"} else "error"
+            values = snapshot_columns(snapshot) if final else {"status": status, "error": error}
+            job_id = record["row"]["job_id"]
+            if job_id not in pending:
+                pending[job_id] = record.get("update") or {
+                    "job_id": job_id, "values": values | {"worker_id": record["row"]["worker_id"]},
+                }
 
 
-def run_jobs(process: subprocess.Popen, model_port: int, results: dict) -> int:
+def run_jobs(process: subprocess.Popen, model_port: int, results: dict) -> bool:
     parallel = int(os.environ["WORKER_PARALLEL"])
     interval = float(os.environ["WORKER_HEARTBEAT_INTERVAL"])
-    last_sync, next_claim = time.monotonic(), 0.0
-    with ThreadPoolExecutor(max_workers=parallel) as pool:
+    last_sync, next_claim = time.monotonic() - interval, 0.0
+    batch, claim = None, None
+    exhausted = False
+    with ThreadPoolExecutor(max_workers=parallel) as pool, ThreadPoolExecutor(max_workers=1) as network:
         futures = set()
         stop_error = "worker:failed"
         try:
             while True:
                 sync_due = time.monotonic() - last_sync >= interval
                 if sync_due:
-                    restore_job_results(results["logs"].name)
+                    restore_job_results(results["logs"].name, results["pending"])
+                if batch is not None and batch.done():
+                    rejected = batch.result()
+                    if rejected is not None:
+                        acknowledge_batch(results, batch.updates, rejected)
+                    batch = None
                 if process.poll() is not None:
                     stop_error = "backend:exited"
-                    raise RuntimeError(f"model backend exited with code {process.returncode}")
-                finished = False
+                    logging.error("Model backend exited with code %s; interrupting active jobs", process.returncode)
+                    break
                 for future in list(futures):
                     control = future.control
                     if future.done():
                         record_job_progress(control, future.result())
                         publish_result(results, future.row, control["record"]["snapshot"])
                         futures.remove(future)
-                        finished = True
                     else:
                         if time.time() - control["record"]["heartbeat_at"] > float(os.environ["WORKER_STALE_AFTER"]):
                             if not control["stopped"].is_set():
                                 logging.warning("Job %s heartbeat expired; stopping its processes", future.row["job_id"])
                             request_job_stop(control, "job:heartbeat_timeout")
                             stop_token_processes(control["record"]["token"])
-                        if sync_due and control["record"]["snapshot"] is not None:
+                        if sync_due and control["record"]["snapshot"] is not None and control["record"]["snapshot"]["job"]["status"] == "running":
                             publish_result(results, future.row, control["record"]["snapshot"])
-                if sync_due or finished:
-                    flush_results(results)
+                if sync_due:
+                    if batch is None and results["pending"]:
+                        updates = results["pending"].copy()
+                        batch = network.submit(send_batch, updates)
+                        batch.updates = updates
                     last_sync = time.monotonic()
-                exhausted = False
-                while len(futures) < parallel and time.monotonic() >= next_claim:
+                if claim is not None and claim.done():
                     try:
-                        row = plan_request(
-                            "claim", model=os.environ["WORKER_MODEL_ALIAS"] or os.environ["WORKER_MODEL"],
-                            worker_id=results["logs"].name,
-                            exclude_job_ids=list(results["published"] | {future.row["job_id"] for future in futures}),
-                        )
+                        row = claim.result()
                     except Exception:
                         logging.exception("Google Sheets claim failed; retrying after heartbeat interval")
                         next_claim = time.monotonic() + interval
-                        break
-                    if row is None:
-                        next_claim = time.monotonic() + interval
-                        exhausted = True
-                        break
-                    slot = next(slot for slot in range(parallel) if all(future.slot != slot for future in futures))
-                    control = create_job_control(row, results["logs"].name)
-                    future = pool.submit(
-                        run_job, row, results["logs"].name, results["logs"], slot,
-                        model_port + 1, interval, partial(record_job_progress, control), control=control,
+                    else:
+                        exhausted = row is None
+                        if row is None:
+                            next_claim = time.monotonic() + interval
+                        else:
+                            slot = next(slot for slot in range(parallel) if all(future.slot != slot for future in futures))
+                            control = create_job_control(row, results["logs"].name)
+                            future = pool.submit(
+                                run_job, row, results["logs"].name, results["logs"], slot,
+                                model_port + 1, interval, partial(record_job_progress, control), control=control,
+                            )
+                            future.control, future.row, future.slot = control, row, slot
+                            futures.add(future)
+                    claim = None
+                if len(futures) < parallel and claim is None and time.monotonic() >= next_claim:
+                    claim = network.submit(
+                        plan_request, "claim", model=os.environ["WORKER_MODEL_ALIAS"] or os.environ["WORKER_MODEL"],
+                        worker_id=results["logs"].name,
+                        exclude_job_ids=list(results["published"] | {future.row["job_id"] for future in futures}),
                     )
-                    future.control, future.row, future.slot = control, row, slot
-                    futures.add(future)
-                if not futures and exhausted and not results["pending"]:
+                if not futures and claim is None and exhausted and not results["pending"] and batch is None:
                     break
-                if futures:
-                    wait(futures, timeout=1)
+                waiting = futures | {item for item in (batch, claim) if item is not None}
+                if waiting:
+                    wait(waiting, timeout=1, return_when="FIRST_COMPLETED")
                 else:
                     time.sleep(1)
         except (KeyboardInterrupt, SystemExit) as error:
@@ -413,17 +469,31 @@ def run_jobs(process: subprocess.Popen, model_port: int, results: dict) -> int:
                 except Exception:
                     request_job_stop(future.control, stop_error)
                     save_job_control(future.control)
+                    results["published"].add(future.row["job_id"])
                     logging.exception("Job %s failed during worker shutdown", future.row["job_id"])
                 else:
                     record_job_progress(future.control, snapshot)
                     publish_result(results, future.row, snapshot)
-    return 0
+            if claim is not None:
+                try:
+                    row = claim.result()
+                    if row is not None:
+                        control = create_job_control(row, results["logs"].name)
+                        request_job_stop(control, stop_error)
+                        control["record"]["heartbeat_at"] = 0
+                        save_job_control(control)
+                except Exception:
+                    logging.exception("Google Sheets claim failed during worker shutdown")
+            if batch is not None:
+                rejected = batch.result()
+                if rejected is not None:
+                    acknowledge_batch(results, batch.updates, rejected)
+            flush_results(results)
+    return stop_error != "backend:exited"
 
 
 def execute_plan(logs: Path) -> int:
     with reserve_gpu(), reserve_ports(int(os.environ["WORKER_PARALLEL"])) as model_port:
-
-        restore_job_results(logs.name)
 
         with (logs / "results.csv").open("a", newline="", encoding="utf-8") as output:
             writer = csv.DictWriter(output, fieldnames=FIELDS, lineterminator="\n")
@@ -436,8 +506,11 @@ def execute_plan(logs: Path) -> int:
                 "published": set(), "max_input_tokens": {}, "started_at": psutil.Process().create_time(),
                 "pending": {},
             }
-            with start_backend(logs, model_port) as process:
-                return run_jobs(process, model_port, results)
+            while True:
+                with start_backend(logs, model_port) as process:
+                    if run_jobs(process, model_port, results):
+                        return 0
+                logging.warning("Restarting model backend; interrupted jobs remain excluded for this worker")
 
 
 def stop_processes(record: dict) -> None:

@@ -29,6 +29,64 @@ DEFAULTS = {
 
 
 class ScaffoldTest(unittest.TestCase):
+    def test_backend_error_body_becomes_http_error_with_original_cause(self):
+        from openai import AsyncOpenAI, BadRequestError
+        async def check():
+            client_class = httpx.AsyncClient
+            for native, expected in [("invalid_tool_call", "model:invalid_tool_call"), ("incomplete_tool_call", "model:invalid_tool_call"), ("prefill_memory_aborted", "backend:memory_guard"), ("prefill_memory_exceeded", "backend:memory_guard")]:
+                for status in (200, 500):
+                    with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DEFAULTS | {
+                        "BACKEND_MODEL_BASE_URL": "http://backend/v1", "WORKER_MODEL": "m", "WORKER_BACKEND": "external", "SCAFFOLD_FEATURES": "empty",
+                    }):
+                        app = create_app(Path(directory))
+                        async with AsyncOpenAI(base_url="http://scaffold/v1", api_key="local", http_client=client_class(
+                            transport=httpx.ASGITransport(app=app),
+                        )) as client:
+                            with patch("scaffolds.simple_middleware.app.httpx", SimpleNamespace(
+                                AsyncClient=lambda **kw: client_class(transport=httpx.MockTransport(lambda request: httpx.Response(
+                                    status, json={"error": {"code": native, "message": "original reason"}}
+                                )), **kw), TimeoutException=httpx.TimeoutException, RequestError=httpx.RequestError,
+                            )), self.assertRaises(BadRequestError) as caught:
+                                await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "test"}])
+                        self.assertIn(expected, str(caught.exception))
+                        self.assertIn("original reason", str(caught.exception))
+                        self.assertEqual(len((Path(directory) / "model-responses.jsonl").read_text().splitlines()), 1)
+        asyncio.run(check())
+
+    def test_benchmark_error_codes_preserve_cause_and_distinguish_inspect(self):
+        for module in ("benchmarks.gaia.run", "benchmarks.gaia_mcp.run"):
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DEFAULTS | {"INSPECT_LOG_DIR": str(Path(directory) / "inspect-logs")}):
+                hook = importlib.import_module(module).JobMetrics()
+                for message, traceback, expected in [
+                    ("400: model:invalid_tool_call: bad XML", "", "model:invalid_tool_call"),
+                    ("400: backend:memory_guard: too much memory", "", "backend:memory_guard"),
+                    ("NoneType is not iterable", "chat_choices_from_openai: choices = list(response.choices)", "inspect:response_format"),
+                    ("other failure", "", "benchmark:exception"),
+                ]:
+                    sample = SimpleNamespace(events=[], scores={}, error=SimpleNamespace(message=message, traceback=traceback))
+                    asyncio.run(hook.on_sample_end(SimpleNamespace(sample=sample)))
+                    self.assertEqual(hook.error, expected)
+
+    def test_sample_time_limit_is_error_and_preserves_score(self):
+        from worker.worker import snapshot_columns
+        from worker.job import job_snapshot
+        import time
+        for module in ("benchmarks.gaia.run", "benchmarks.gaia_mcp.run"):
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DEFAULTS | {"INSPECT_LOG_DIR": str(Path(directory) / "inspect-logs")}):
+                hook = importlib.import_module(module).JobMetrics()
+                event = SimpleNamespace(event="sample_limit", model_dump=lambda **_: {"event": "sample_limit", "type": "time"})
+                sample = SimpleNamespace(events=[event], scores={"answer": SimpleNamespace(value=0)}, error=None)
+                asyncio.run(hook.on_sample_end(SimpleNamespace(sample=sample)))
+                benchmark = json.loads((Path(directory) / "benchmark.json").read_text())
+                self.assertEqual(benchmark, {"result": "timeout", "score": 0, "error": "sample_time_limit"})
+                snapshot = job_snapshot({"logs": Path(directory), "started": time.monotonic() - 10,
+                                         "report": {"status": "done", "error": None, "time_limit_seconds": 10}})
+                self.assertEqual(snapshot["job"]["status"], "error")
+                columns = snapshot_columns(snapshot)
+                self.assertEqual(columns["status"], "error")
+                self.assertEqual(columns["error"], "job:timeout")
+                self.assertEqual(columns["score"], 0)
+
     def test_empty_feature_passes_requests_and_responses_without_extra_model_calls(self):
         async def check():
             with patch.dict(os.environ, DEFAULTS | {"SCAFFOLD_FEATURES": "empty"}, clear=True):
@@ -65,6 +123,43 @@ class ScaffoldTest(unittest.TestCase):
                         await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "test"}])
                 self.assertEqual(caught.exception.body["message"], detail)
                 self.assertIn(detail, str(caught.exception))
+        asyncio.run(check())
+
+    def test_omlx_context_error_reaches_inspect_and_benchmark_report(self):
+        from inspect_ai.model._openai import openai_handle_bad_request
+        from openai import AsyncOpenAI, BadRequestError
+        from benchmarks.gaia_mcp.run import JobMetrics as MCPJobMetrics
+
+        async def check():
+            detail = "Prompt is too long: 271034 tokens > 262144 maximum context length"
+            client_class = httpx.AsyncClient
+            transport = httpx.MockTransport(lambda request: httpx.Response(400, json={
+                "error": {"message": detail, "code": "context_length_exceeded"},
+            }))
+            with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, DEFAULTS | {
+                "BACKEND_MODEL_BASE_URL": "http://backend/v1", "WORKER_MODEL": "m",
+                "WORKER_BACKEND": "external", "SCAFFOLD_FEATURES": "",
+                "INSPECT_LOG_DIR": str(Path(directory) / "inspect-logs"),
+            }), patch("scaffolds.simple_middleware.app.httpx", Mock(
+                wraps=httpx, AsyncClient=lambda **kw: client_class(transport=transport, **kw),
+            )):
+                app = create_app(Path(directory))
+                async with AsyncOpenAI(base_url="http://scaffold/v1", api_key="local", http_client=client_class(
+                    transport=httpx.ASGITransport(app=app),
+                )) as client:
+                    with self.assertRaises(BadRequestError) as caught:
+                        await client.chat.completions.create(model="m", messages=[{"role": "user", "content": "test"}])
+                output = openai_handle_bad_request("m", caught.exception)
+                self.assertEqual(output.stop_reason, "model_length")
+                event = SimpleNamespace(event="model", model_dump=lambda **_: {
+                    "event": "model", "output": output.model_dump(mode="json"),
+                })
+                for metrics in (JobMetrics, MCPJobMetrics):
+                    hook = metrics()
+                    sample = SimpleNamespace(events=[event], scores={}, error=None)
+                    await hook.on_sample_end(SimpleNamespace(sample=sample))
+                    self.assertEqual(hook.result, "context_overflow")
+                    self.assertEqual(hook.error, "model:context_overflow")
         asyncio.run(check())
 
     def test_scaffold_uses_worker_model_local_key_and_explicit_log_directory(self):
